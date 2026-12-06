@@ -10,6 +10,21 @@ import { schoolFrom } from "@/app/site/signin/find-school";
 import { sendVerificationCode } from "@/app/site/register/actions";
 import { dropSchool } from "./helpers";
 
+/**
+ * The seam is the mailer, not `fetch`: email goes over SMTP. `deliver` still
+ * does its real work around this, so the outbound record is still written.
+ * Held by default, which is what a deployment with no provider does.
+ */
+const sendEmail = vi.hoisted(() =>
+  vi.fn<() => Promise<{ status: "held" | "sent" | "failed"; error?: string }>>(async () => ({
+    status: "held",
+  })),
+);
+vi.mock("@/lib/delivery", async (actual) => ({
+  ...(await actual<typeof import("@/lib/delivery")>()),
+  send: sendEmail,
+}));
+
 const stamp = Date.now().toString(36);
 const made: string[] = [];
 const sub = (n: string) => `${n}${stamp}`;
@@ -159,6 +174,7 @@ describe("finding a school from what a person types", () => {
 
 describe("registering when the site cannot send email", () => {
   afterEach(() => {
+    sendEmail.mockResolvedValue({ status: "held" });
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
   });
@@ -178,10 +194,7 @@ describe("registering when the site cannot send email", () => {
   });
 
   it("reports a provider that refused the message, rather than pretending it went", async () => {
-    vi.stubEnv("EMAIL_API_URL", "https://provider.test/send");
-    vi.stubEnv("EMAIL_API_KEY", "key");
-    vi.stubEnv("EMAIL_BODY_TEMPLATE", "{}");
-    vi.stubGlobal("fetch", async () => new Response("no credit", { status: 402 }));
+    sendEmail.mockResolvedValue({ status: "failed", error: "535 not accepted" });
     const out = await sendVerificationCode(`failed-${stamp}@register.test`);
     expect(out.ok).toBe(false);
     expect(out.ok === false && out.error).toMatch(/could not be sent/);
@@ -189,10 +202,7 @@ describe("registering when the site cannot send email", () => {
 
   it("never sends the verification code in the clear to the screen when mail did go out", async () => {
     vi.stubEnv("NODE_ENV", "production");
-    vi.stubEnv("EMAIL_API_URL", "https://provider.test/send");
-    vi.stubEnv("EMAIL_API_KEY", "key");
-    vi.stubEnv("EMAIL_BODY_TEMPLATE", '{"to":"{{to}}","text":"{{body}}"}');
-    vi.stubGlobal("fetch", async () => new Response("{}", { status: 200 }));
+    sendEmail.mockResolvedValue({ status: "sent" });
     const out = await sendVerificationCode(`sent-${stamp}@register.test`);
     expect(out.ok).toBe(true);
     expect("devCode" in out && out.devCode).toBeFalsy();

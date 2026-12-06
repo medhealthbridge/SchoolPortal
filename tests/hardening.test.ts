@@ -107,8 +107,12 @@ describe("configuration check", () => {
   });
 
   it("catches a half-configured provider, which would send nothing", () => {
-    const half = { ...good, EMAIL_API_KEY: "k" };
-    expect(configProblems(half).map((p) => p.key)).toContain("EMAIL_API_KEY");
+    expect(
+      configProblems({ ...good, SMTP_USER: "me@example.test" }).map((p) => p.key),
+    ).toContain("SMTP_PASS");
+    expect(configProblems({ ...good, SMS_API_KEY: "k" }).map((p) => p.key)).toContain(
+      "SMS_API_KEY",
+    );
   });
 
   it("refuses to start in production and only warns in development", () => {
@@ -157,18 +161,36 @@ describe("the scheduled runner", () => {
   });
 });
 
+/**
+ * Email goes out over SMTP, so the mailer is the seam to hold still — not
+ * `fetch`. The module keeps one transport once it has built it, so each test
+ * loads the module afresh rather than inheriting the last one's.
+ */
+const sendMail = vi.hoisted(() => vi.fn());
+vi.mock("nodemailer", () => ({
+  createTransport: () => ({ sendMail }),
+}));
+
+async function freshSend() {
+  vi.resetModules();
+  return (await import("@/lib/delivery")).send;
+}
+
 describe("delivery", () => {
   afterEach(() => {
-    for (const k of ["EMAIL_API_URL", "EMAIL_API_KEY", "EMAIL_BODY_TEMPLATE", "EMAIL_FROM"]) {
+    for (const k of ["SMTP_USER", "SMTP_PASS", "SMTP_FROM", "SMTP_HOST", "SMTP_PORT"]) {
       delete process.env[k];
     }
+    sendMail.mockReset();
     vi.unstubAllGlobals();
   });
 
   it("holds the message when no provider is configured", async () => {
+    const send = await freshSend();
     expect(await send({ channel: "email", to: "a@b.test", body: "hi" })).toEqual({
       status: "held",
     });
+    expect(sendMail).not.toHaveBeenCalled();
   });
 
   it("escapes the message into the provider's JSON", () => {
@@ -177,40 +199,66 @@ describe("delivery", () => {
     expect(JSON.parse(filled).text).toBe('he said "hi"\nbye');
   });
 
-  it("posts to the provider and reports it sent", async () => {
-    process.env.EMAIL_API_URL = "https://provider.test/send";
-    process.env.EMAIL_API_KEY = "key";
-    process.env.EMAIL_BODY_TEMPLATE = '{"to":"{{to}}","text":"{{body}}"}';
-    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
-    vi.stubGlobal("fetch", fetchMock);
+  it("hands the message to the mailer and reports it sent", async () => {
+    process.env.SMTP_USER = "school@example.test";
+    process.env.SMTP_PASS = "secret";
+    process.env.SMTP_FROM = "St. Mary <school@example.test>";
+    sendMail.mockResolvedValue({ messageId: "1" });
 
-    expect(await send({ channel: "email", to: "a@b.test", body: "hi" })).toEqual({
-      status: "sent",
+    const send = await freshSend();
+    expect(
+      await send({
+        channel: "email",
+        to: "a@b.test",
+        subject: "Hello",
+        body: "hi",
+        html: "<p>hi</p>",
+      }),
+    ).toEqual({ status: "sent" });
+    expect(sendMail).toHaveBeenCalledWith({
+      from: "St. Mary <school@example.test>",
+      to: "a@b.test",
+      subject: "Hello",
+      text: "hi",
+      html: "<p>hi</p>",
     });
-    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
-    expect(JSON.parse(String(init.body))).toEqual({ to: "a@b.test", text: "hi" });
   });
 
   it("records why the provider refused, rather than losing it", async () => {
-    process.env.EMAIL_API_URL = "https://provider.test/send";
-    process.env.EMAIL_API_KEY = "key";
-    process.env.EMAIL_BODY_TEMPLATE = '{"to":"{{to}}"}';
-    vi.stubGlobal("fetch", async () => new Response("no credit", { status: 402 }));
+    process.env.SMTP_USER = "school@example.test";
+    process.env.SMTP_PASS = "secret";
+    sendMail.mockRejectedValue(new Error("535 5.7.8 Username and Password not accepted"));
 
+    const send = await freshSend();
     const outcome = await send({ channel: "email", to: "a@b.test", body: "hi" });
     expect(outcome.status).toBe("failed");
-    expect(outcome.error).toContain("402");
-    expect(outcome.error).toContain("no credit");
+    expect(outcome.error).toContain("535");
+    expect(outcome.error).toContain("not accepted");
   });
 
   it("treats a provider that never answers as a failure, not a hang", async () => {
-    process.env.EMAIL_API_URL = "https://provider.test/send";
-    process.env.EMAIL_API_KEY = "key";
-    process.env.EMAIL_BODY_TEMPLATE = "{}";
-    vi.stubGlobal("fetch", async () => {
-      throw new Error("ETIMEDOUT");
-    });
+    process.env.SMTP_USER = "school@example.test";
+    process.env.SMTP_PASS = "secret";
+    sendMail.mockRejectedValue(new Error("ETIMEDOUT"));
+
+    const send = await freshSend();
     expect((await send({ channel: "email", to: "a@b.test", body: "hi" })).status).toBe("failed");
+  });
+
+  it("sends an SMS through its own provider, which is still HTTP", async () => {
+    process.env.SMS_API_URL = "https://sms.test/send";
+    process.env.SMS_API_KEY = "key";
+    process.env.SMS_BODY_TEMPLATE = '{"to":"{{to}}","text":"{{body}}"}';
+    const fetchMock = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const send = await freshSend();
+    expect(await send({ channel: "sms", to: "+639171234567", body: "hi" })).toEqual({
+      status: "sent",
+    });
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(String(init.body))).toEqual({ to: "+639171234567", text: "hi" });
+    for (const k of ["SMS_API_URL", "SMS_API_KEY", "SMS_BODY_TEMPLATE"]) delete process.env[k];
   });
 
   it("never sends an in-app notification out of the building", async () => {
