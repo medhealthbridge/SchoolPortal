@@ -1,7 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import { and, count, eq, inArray, isNull } from "drizzle-orm";
+import { and, count, eq, inArray, isNull, sql } from "drizzle-orm";
 import { withTenant, type Tx } from "@/db";
 import {
   attendanceRecords,
@@ -70,6 +70,14 @@ export async function saveClass(_prev: ActionResult, form: FormData): Promise<Ac
   if (endsAt <= startsAt) return { error: "The class has to end after it starts." };
 
   const result = await withTenant(school.id, async (tx): Promise<ActionResult> => {
+    // The clash check below reads, then writes. Two people building the
+    // schedule at once would each read a free slot and each save into it,
+    // leaving a teacher in two classes at the same hour. This holds the
+    // school's schedule for the rest of the transaction, so the second one
+    // reads the first one's class and reports the clash. Schedules are
+    // written rarely, so one lock for the school is cheap enough.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`schedule:${school.id}`}, 0))`);
+
     const year = await currentYear(tx, school.id);
     if (!year) return { error: "Set the current school year in Setup first." };
 
